@@ -11,6 +11,10 @@ on:
         description: Repository-relative path of the app to upgrade
         default: "."
         type: string
+      install-path:
+        description: Repository-relative directory with the lockfile; empty means app-path
+        default: ""
+        type: string
       policy:
         description: Upgrade policy, security or latest
         required: true
@@ -157,6 +161,7 @@ jobs:
           NEXT_UPGRADE_ROOT: ${{ github.workspace }}/consumer
           NEXT_UPGRADE_CLI_PATH: ${{ github.workspace }}/action/node_modules/next/dist/bin/next
           NEXT_UPGRADE_APP_PATH: ${{ inputs.app-path }}
+          NEXT_UPGRADE_INSTALL_PATH: ${{ inputs.install-path }}
           NEXT_UPGRADE_POLICY: ${{ inputs.policy }}
         run: node action/scripts/upgrade.mjs
 
@@ -252,6 +257,7 @@ jobs:
           NEXT_UPGRADE_ARTIFACT_DIR: ${{ runner.temp }}/next-upgrade-candidates
           NEXT_UPGRADE_CLI_PATH: ${{ github.workspace }}/action/node_modules/next/dist/bin/next
           NEXT_UPGRADE_APP_PATH: ${{ inputs.app-path }}
+          NEXT_UPGRADE_INSTALL_PATH: ${{ inputs.install-path }}
           NEXT_UPGRADE_POLICY: ${{ inputs.policy }}
           NEXT_UPGRADE_AGENT: ${{ inputs.agent }}
           NEXT_UPGRADE_AUTH: ${{ inputs.auth }}
