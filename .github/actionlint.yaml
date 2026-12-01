@@ -1,5 +1,5 @@
 paths:
-  .github/workflows/next-upgrade.yml:
+  .github/workflows/next-upgrade-app.yml:
     ignore:
       # actionlint does not know the job.workflow_* contexts yet.
       - 'property "workflow_(repository|sha|ref)" is not defined'

@@ -22,7 +22,7 @@ jobs:
           node-version: 24
           package-manager-cache: false
       - run: npm ci
-      # Same as the "Create the agent user" step of next-upgrade.yml.
+      # Same as the "Create the agent user" step of next-upgrade-app.yml.
       - name: Create the agent user
         run: |
           set -euo pipefail
