@@ -68,18 +68,16 @@ jobs:
         env:
           APP_PATH: ${{ inputs.app-path }}
           APP_PATHS: ${{ inputs.app-paths }}
+        shell: node {0}
         run: |
-          set -euo pipefail
-          node -e '
-            const { APP_PATH, APP_PATHS, GITHUB_OUTPUT } = process.env;
-            const listed = APP_PATHS.split("\n").map((line) => line.trim()).filter(Boolean);
-            const apps = [...new Set(listed.length > 0 ? listed : [APP_PATH])];
-            if (apps.length > 50) {
-              console.error("List at most 50 apps in app-paths.");
-              process.exit(1);
-            }
-            require("node:fs").appendFileSync(GITHUB_OUTPUT, `apps=${JSON.stringify(apps)}\n`);
-          '
+          const { APP_PATH, APP_PATHS, GITHUB_OUTPUT } = process.env;
+          const listed = APP_PATHS.split("\n").map((line) => line.trim()).filter(Boolean);
+          const apps = [...new Set(listed.length > 0 ? listed : [APP_PATH])];
+          if (apps.length > 50) {
+            console.error("List at most 50 apps in app-paths.");
+            process.exit(1);
+          }
+          require("node:fs").appendFileSync(GITHUB_OUTPUT, `apps=${JSON.stringify(apps)}\n`);
 
   upgrade:
     name: Upgrade ${{ matrix.app-path }}
