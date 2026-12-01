@@ -89,7 +89,7 @@ jobs:
       fail-fast: false
       matrix:
         app-path: ${{ fromJSON(needs.list-apps.outputs.apps) }}
-    uses: ./.github/workflows/next-upgrade-app.yml
+    uses: $/.github/workflows/next-upgrade-app.yml
     with:
       next-version: ${{ inputs.next-version }}
       app-path: ${{ matrix.app-path }}

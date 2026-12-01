@@ -3,3 +3,7 @@ paths:
     ignore:
       # actionlint does not know the job.workflow_* contexts yet.
       - 'property "workflow_(repository|sha|ref)" is not defined'
+  .github/workflows/next-upgrade.yml:
+    ignore:
+      # actionlint does not know the $/ self-repository syntax yet.
+      - 'reusable workflow call "\$/\.github/workflows/next-upgrade-app\.yml" at "uses" is not following the format'
