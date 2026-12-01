@@ -44,7 +44,7 @@ describeE2E("check-upgrade stage", () => {
     return { directory, baseSha };
   }
 
-  async function checkUpgrade({ t, root, appPath, policy, cli }) {
+  async function checkUpgrade({ t, root, appPath, installPath, policy, cli }) {
     const scratchTmp = await tempDirectory({ t, prefix: "next-upgrade-test-tmp-" });
     // The agent user installs the dependencies in the scratch under TMPDIR.
     await chmod(scratchTmp, 0o755);
@@ -92,6 +92,7 @@ if (process.argv[2] === "--version") {
         NEXT_UPGRADE_STAGE: "check-upgrade",
         NEXT_UPGRADE_ROOT: root,
         NEXT_UPGRADE_APP_PATH: appPath ?? ".",
+        NEXT_UPGRADE_INSTALL_PATH: installPath ?? "",
         NEXT_UPGRADE_POLICY: policy ?? "security",
         NEXT_UPGRADE_CLI_PATH: script,
         GITHUB_OUTPUT: outputPath,
@@ -296,6 +297,33 @@ if (process.argv[2] === "--version") {
       assert.match(result.stderr, /Invalid repository-relative upgrade path/u);
       assert.deepEqual(result.calls, []);
     });
+
+    test("rejects an install path outside the repository", async (t) => {
+      const result = await checkUpgrade({
+        t,
+        root,
+        installPath: "../x",
+        cli: { handoff: readyHandoff },
+      });
+      assert.equal(result.status, 1);
+      assert.deepEqual(result.output, {});
+      assert.match(result.stderr, /Invalid repository-relative upgrade path/u);
+      assert.deepEqual(result.calls, []);
+    });
+
+    test("rejects an install path that is not above the app", async (t) => {
+      const result = await checkUpgrade({
+        t,
+        root,
+        appPath: "apps/web",
+        installPath: "apps/we",
+        cli: { handoff: readyHandoff },
+      });
+      assert.equal(result.status, 1);
+      assert.deepEqual(result.output, {});
+      assert.match(result.stderr, /must be the app path or a directory above it/u);
+      assert.deepEqual(result.calls, []);
+    });
   });
 
   describe("in a nested app", () => {
@@ -324,7 +352,7 @@ if (process.argv[2] === "--version") {
       assert.equal(upgrade.env.__NEXT_UPGRADE_EXPECTED_CLI_VERSION, "15.5.0");
     });
 
-    test("fails when the app has no lockfile", async (t) => {
+    test("fails when the app has no lockfile and no install path", async (t) => {
       const result = await checkUpgrade({ t, root, appPath: ".", cli: { handoff: readyHandoff } });
       assert.equal(result.status, 1);
       assert.equal(result.output.status, "failed");
@@ -332,6 +360,82 @@ if (process.argv[2] === "--version") {
       assert.deepEqual(result.calls, []);
     });
   });
+
+  const npmWorkspace = {
+    "package.json": `${JSON.stringify({ name: "root", version: "1.0.0", private: true, workspaces: ["apps/*"] }, null, 2)}\n`,
+    "package-lock.json": `${JSON.stringify(
+      {
+        name: "root",
+        version: "1.0.0",
+        lockfileVersion: 3,
+        requires: true,
+        packages: {
+          "": { name: "root", version: "1.0.0", workspaces: ["apps/*"] },
+          "apps/web": { version: "1.0.0" },
+          "node_modules/web": { resolved: "apps/web", link: true },
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    "apps/web/package.json": `${JSON.stringify({ name: "web", version: "1.0.0", private: true }, null, 2)}\n`,
+  };
+  const pnpmWorkspace = {
+    "package.json": `${JSON.stringify({ name: "root", version: "1.0.0", private: true }, null, 2)}\n`,
+    "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+    "pnpm-lock.yaml":
+      "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .: {}\n\n  apps/web: {}\n",
+    "apps/web/package.json": `${JSON.stringify({ name: "web", version: "1.0.0", private: true }, null, 2)}\n`,
+  };
+
+  for (const [manager, files] of Object.entries({ npm: npmWorkspace, pnpm: pnpmWorkspace })) {
+    describe(`in an ${manager} workspace`, () => {
+      let root;
+      let baseSha;
+      before(async () => {
+        ({ directory: root, baseSha } = await sharedRepository({ files }));
+      });
+      after(() => rm(root, { recursive: true, force: true }));
+
+      test("installs at the install path and runs the CLI in the app directory", async (t) => {
+        const result = await checkUpgrade({
+          t,
+          root,
+          appPath: "apps/web",
+          installPath: ".",
+          cli: { handoff: readyHandoff },
+        });
+        assert.equal(result.status, 0, result.stderr);
+        const id = candidateKey({ path: "apps/web", policy: "security" });
+        assert.deepEqual(result.output, {
+          status: "ready",
+          "base-sha": baseSha,
+          "candidate-id": id,
+        });
+        const upgrade = result.calls[1];
+        assert.deepEqual(upgrade.args, ["upgrade", ".", "--agent=security"]);
+        assert.ok(upgrade.cwd.endsWith(`/${id}/apps/web`), upgrade.cwd);
+      });
+
+      test("fails without an install path", async (t) => {
+        const result = await checkUpgrade({
+          t,
+          root,
+          appPath: "apps/web",
+          cli: { handoff: readyHandoff },
+        });
+        assert.equal(result.status, 1);
+        assert.equal(result.output.status, "failed");
+        assert.match(
+          result.stderr,
+          manager === "npm"
+            ? /do not support apps inside a workspace yet/u
+            : /do not support pnpm workspaces yet/u,
+        );
+        assert.deepEqual(result.calls, []);
+      });
+    });
+  }
 
   describe("with an unsupported setup", () => {
     const cases = [
@@ -352,20 +456,54 @@ if (process.argv[2] === "--version") {
         error: /do not support pnpm workspaces yet/u,
       },
       {
-        name: "a pnpm workspace above the app",
+        name: "a pnpm workspace above the app and no install path",
         appPath: "apps/web",
         files: { "pnpm-workspace.yaml": "ignoredBuiltDependencies: []\n" },
         error: /do not support pnpm workspaces yet/u,
       },
       {
-        name: "workspaces in a package.json above the app",
+        name: "workspaces in a package.json above the app and no install path",
         appPath: "apps/web",
         files: { "package.json": '{ "private": true, "workspaces": ["apps/*"] }\n' },
         error: /do not support apps inside a workspace yet/u,
       },
+      {
+        name: "a pnpm workspace above the install path",
+        appPath: "apps/web",
+        installPath: "apps",
+        files: {
+          "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+          "apps/package.json": '{ "private": true, "workspaces": ["web"] }\n',
+          "apps/package-lock.json": '{ "lockfileVersion": 3, "packages": {} }\n',
+          "apps/web/package-lock.json": null,
+        },
+        error: /do not support pnpm workspaces yet/u,
+      },
+      {
+        name: "workspaces between the app and the install path",
+        appPath: "apps/web",
+        installPath: ".",
+        files: {
+          "package.json": '{ "private": true, "workspaces": ["apps"] }\n',
+          "package-lock.json": '{ "lockfileVersion": 3, "packages": {} }\n',
+          "apps/package.json": '{ "private": true, "workspaces": ["web"] }\n',
+          "apps/web/package-lock.json": null,
+        },
+        error: /do not support apps inside a workspace yet/u,
+      },
+      {
+        name: "lockfiles at both the app and the install path",
+        appPath: "apps/web",
+        installPath: ".",
+        files: {
+          "package.json": '{ "private": true, "workspaces": ["apps/*"] }\n',
+          "package-lock.json": '{ "lockfileVersion": 3, "packages": {} }\n',
+        },
+        error: /the app has its own package-lock\.json/u,
+      },
       { name: "bun.lock", files: { "bun.lock": "{}\n" }, error: /do not support bun\.lock yet/u },
     ];
-    for (const { name, appPath, files, error } of cases) {
+    for (const { name, appPath, installPath, files, error } of cases) {
       test(`fails with ${name}`, async (t) => {
         const directory = await tempDirectory({ t, prefix: "next-upgrade-test-consumer-" });
         const app = { ...appFiles(appPath ?? "."), ...files };
@@ -379,6 +517,7 @@ if (process.argv[2] === "--version") {
           t,
           root: directory,
           appPath,
+          installPath,
           cli: { handoff: readyHandoff },
         });
         assert.equal(result.status, 1);

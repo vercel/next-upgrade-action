@@ -87,30 +87,44 @@ async function fakeAgent() {
   await response.text();
   if (scenario !== "nothing") {
     const version = scenario === "wrong-version" ? "15.5.0" : "15.5.1";
-    const manifestPath = path.join(root, "package.json");
+    const app = JSON.parse(
+      /Run the app commands from ("(?:[^"\\]|\\.)*")\./u.exec(instructions)[1],
+    );
+    const manifestPath = path.join(app, "package.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     manifest.dependencies = { next: version };
     fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    let installRoot = app;
+    while (
+      !["package-lock.json", "pnpm-lock.yaml", "yarn.lock"].some((file) =>
+        fs.existsSync(path.join(installRoot, file)),
+      )
+    ) {
+      installRoot = path.dirname(installRoot);
+    }
+
+    const importer = path.relative(installRoot, app);
     // The stale-lockfile agent leaves the lockfile at the installed version.
     if (scenario !== "stale-lockfile") {
-      if (fs.existsSync(path.join(root, "yarn.lock"))) {
+      if (fs.existsSync(path.join(installRoot, "yarn.lock"))) {
         fs.appendFileSync(
-          path.join(root, "yarn.lock"),
+          path.join(installRoot, "yarn.lock"),
           `next@${version}:\n  version "${version}"\n  resolved "https://registry.yarnpkg.com/next/-/next-${version}.tgz"\n`,
         );
-      } else if (fs.existsSync(path.join(root, "pnpm-lock.yaml"))) {
-        const lock = fs.readFileSync(path.join(root, "pnpm-lock.yaml"), "utf8");
+      } else if (fs.existsSync(path.join(installRoot, "pnpm-lock.yaml"))) {
+        const lock = fs.readFileSync(path.join(installRoot, "pnpm-lock.yaml"), "utf8");
+        const key = importer || ".";
         fs.writeFileSync(
-          path.join(root, "pnpm-lock.yaml"),
+          path.join(installRoot, "pnpm-lock.yaml"),
           lock.replace(
-            "  .: {}\n",
-            `  .:\n    dependencies:\n      next:\n        specifier: ${version}\n        version: ${version}\n`,
+            `  ${key}: {}\n`,
+            `  ${key}:\n    dependencies:\n      next:\n        specifier: ${version}\n        version: ${version}\n`,
           ),
         );
       } else {
-        const lockPath = path.join(root, "package-lock.json");
+        const lockPath = path.join(installRoot, "package-lock.json");
         const lock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
-        lock.packages[""].dependencies = { next: version };
+        lock.packages[importer].dependencies = { next: version };
         lock.packages["node_modules/next"] = {
           version,
           resolved: `https://registry.npmjs.org/next/-/next-${version}.tgz`,
@@ -319,7 +333,7 @@ export function upgradeTestSetup({ files }) {
     requests.splice(0);
   });
 
-  const upgrade = async ({ t, scenario }) => {
+  const upgrade = async ({ t, scenario, appPath = ".", installPath = "" }) => {
     const work = await tempDirectory({ t, prefix: "next-upgrade-e2e-" });
     // The agent user must traverse the scratch and its home under TMPDIR.
     const scratchParent = await tempDirectory({ t, prefix: "next-upgrade-e2e-tmp-" });
@@ -364,7 +378,8 @@ export function upgradeTestSetup({ files }) {
           NEXT_UPGRADE_ROOT: consumer,
           NEXT_UPGRADE_ARTIFACT_DIR: artifacts,
           NEXT_UPGRADE_CLI_PATH: cliPath,
-          NEXT_UPGRADE_APP_PATH: ".",
+          NEXT_UPGRADE_APP_PATH: appPath,
+          NEXT_UPGRADE_INSTALL_PATH: installPath,
           NEXT_UPGRADE_POLICY: "security",
           NEXT_UPGRADE_AGENT: "claude",
           NEXT_UPGRADE_AUTH: "api-key",
@@ -433,7 +448,7 @@ export function upgradeTestSetup({ files }) {
       baseSha,
       credential,
       artifacts,
-      id: candidateKey({ path: ".", policy: "security" }),
+      id: candidateKey({ path: appPath, policy: "security" }),
       index: JSON.parse(await readFile(join(artifacts, "index.json"), "utf8")),
       requests: requests.splice(0),
     };
@@ -449,7 +464,7 @@ export async function assertFailed({ run, error }) {
   assert.match(run.stderr, error);
 }
 
-export async function assertPrepared({ run, lockfile }) {
+export async function assertPrepared({ run, manifest: manifestPath = "package.json", lockfile }) {
   assert.equal(run.code, 0, run.output);
   assert.deepEqual(run.index, {
     baseSha: run.baseSha,
@@ -465,9 +480,9 @@ export async function assertPrepared({ run, lockfile }) {
       .toString()
       .trim()
       .split("\n"),
-    [lockfile, "package.json"].sort(),
+    [lockfile, manifestPath].sort(),
   );
-  const manifest = JSON.parse(await readFile(join(applied, "package.json"), "utf8"));
+  const manifest = JSON.parse(await readFile(join(applied, manifestPath), "utf8"));
   assert.equal(manifest.dependencies.next, targetVersion);
   assert.match(await readFile(join(applied, lockfile), "utf8"), new RegExp(targetVersion, "u"));
 }

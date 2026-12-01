@@ -282,12 +282,18 @@ export function readHandoff(contents) {
   throw new Error("Unsupported Next.js upgrade handoff.");
 }
 
-function validateApp({ appPath, policy }) {
+function validateApp({ appPath, installPath, policy }) {
   if (!policies.has(policy)) {
     throw new Error("Use the security or latest upgrade policy.");
   }
 
-  return normalizeUpgradePath(appPath);
+  const path = normalizeUpgradePath(appPath);
+  const install = installPath ? normalizeUpgradePath(installPath) : path;
+  if (install !== path && install !== "." && !path.startsWith(`${install}/`)) {
+    throw new Error("The install path must be the app path or a directory above it.");
+  }
+
+  return { path, installPath: install };
 }
 
 async function createScratch() {
@@ -306,6 +312,7 @@ async function createScratch() {
 async function checkUpgradeAt({
   root,
   path,
+  installPath,
   policy,
   cliPath,
   baseSha,
@@ -317,13 +324,13 @@ async function checkUpgradeAt({
   const baseRoot = join(privateRoot, "base");
   await checkout({ source: root, root: baseRoot, baseSha });
   for (const file of unsupportedFiles) {
-    if (await statIfExists(join(baseRoot, path, file))) {
+    if (await statIfExists(join(baseRoot, installPath, file))) {
       throw new Error(`Scheduled upgrades do not support ${file} yet.`);
     }
   }
 
-  // pnpm and Yarn look for a workspace root above the app and would install it as part of that
-  // workspace, so the directories above the app count too.
+  // pnpm and Yarn look for a workspace root above the directory they run in, so only the install
+  // path may be one, and every other directory from the app up to the repository root counts.
   const directories = [path];
   while (directories.at(-1) !== ".") {
     directories.push(posix.dirname(directories.at(-1)));
@@ -333,16 +340,17 @@ async function checkUpgradeAt({
     const pnpmWorkspace = join(baseRoot, directory, "pnpm-workspace.yaml");
     if (
       (await statIfExists(pnpmWorkspace)) &&
-      (directory !== path ||
-        /^(?:\{\s*)?["']?packages["']?\s*:/mu.test(
-          (await readFile(pnpmWorkspace, "utf8")).replace(/^\uFEFF/u, ""),
-        ))
+      (directory !== installPath ||
+        (installPath === path &&
+          /^(?:\{\s*)?["']?packages["']?\s*:/mu.test(
+            (await readFile(pnpmWorkspace, "utf8")).replace(/^\uFEFF/u, ""),
+          )))
     ) {
       throw new Error("Scheduled upgrades do not support pnpm workspaces yet.");
     }
 
     const manifest = join(baseRoot, directory, "package.json");
-    if (directory !== path && (await statIfExists(manifest))) {
+    if (directory !== installPath && (await statIfExists(manifest))) {
       const parsed = parseJson({
         value: await readFile(manifest, "utf8"),
         description: `${posix.join(directory, "package.json")}`,
@@ -355,22 +363,28 @@ async function checkUpgradeAt({
 
   const found = [];
   for (const file of Object.keys(lockfiles)) {
-    const info = await statIfExists(join(baseRoot, path, file));
+    const info = await statIfExists(join(baseRoot, installPath, file));
     if (info && info.isFile()) {
       found.push(file);
+    }
+
+    if (installPath !== path && (await statIfExists(join(baseRoot, path, file)))) {
+      throw new Error(
+        `Scheduled upgrades install from the lockfile at the install path, and the app has its own ${file}.`,
+      );
     }
   }
 
   if (found.length !== 1) {
     throw new Error(
-      "Scheduled upgrades need exactly one committed package-lock.json, pnpm-lock.yaml, or yarn.lock next to the app package.json on the default branch.",
+      `Scheduled upgrades need exactly one committed package-lock.json, pnpm-lock.yaml, or yarn.lock ${installPath === path ? "next to the app package.json" : "at the install path"} on the default branch.`,
     );
   }
 
   const manager = lockfiles[found[0]];
   if (
     manager === "yarn" &&
-    (await readFile(join(baseRoot, path, "yarn.lock"), "utf8")).includes("\n__metadata:")
+    (await readFile(join(baseRoot, installPath, "yarn.lock"), "utf8")).includes("\n__metadata:")
   ) {
     throw new Error(
       "Scheduled upgrades support Yarn 1, and the app uses a Yarn 2 or later lockfile.",
@@ -420,7 +434,7 @@ async function checkUpgradeAt({
     await runAsAgentUser({
       file: manager,
       args: installArgs[manager],
-      cwd: appDirectory,
+      cwd: join(candidateRoot, installPath),
       env: {
         ...commandEnv(),
         PATH: `${dirname(process.execPath)}:${systemPath}`,
@@ -523,8 +537,8 @@ function settledStatus({ handoff, path }) {
   return "blocked";
 }
 
-async function checkUpgrade({ root, appPath, policy, cliPath }) {
-  const path = validateApp({ appPath, policy });
+async function checkUpgrade({ root, appPath, installPath: install, policy, cliPath }) {
+  const { path, installPath } = validateApp({ appPath, installPath: install, policy });
   const baseSha = (await git({ cwd: root, args: ["rev-parse", "HEAD"] })).toString().trim();
   const { scratch, privateRoot } = await createScratch();
   const stage = { name: "setup" };
@@ -532,6 +546,7 @@ async function checkUpgrade({ root, appPath, policy, cliPath }) {
     const { handoff } = await checkUpgradeAt({
       root,
       path,
+      installPath,
       policy,
       cliPath,
       baseSha,
@@ -559,6 +574,7 @@ async function runUpgrade({
   root,
   artifactDirectory,
   appPath,
+  installPath: install,
   policy,
   cliPath,
   agent,
@@ -567,7 +583,7 @@ async function runUpgrade({
   model,
   effort,
 }) {
-  const path = validateApp({ appPath, policy });
+  const { path, installPath } = validateApp({ appPath, installPath: install, policy });
   const baseSha = (await git({ cwd: root, args: ["rev-parse", "HEAD"] })).toString().trim();
   const index = { baseSha };
   const { scratch, privateRoot } = await createScratch();
@@ -578,6 +594,7 @@ async function runUpgrade({
       await checkUpgradeAt({
         root,
         path,
+        installPath,
         policy,
         cliPath,
         baseSha,
@@ -620,15 +637,11 @@ async function runUpgrade({
     await copyTree({ source: candidateRoot, destination: snapshotRoot });
     const patch = await candidatePatch({ root: snapshotRoot, baseRoot, baseSha, credential });
     const [manifestText, lockText] = await Promise.all(
-      ["package.json", lockfile].map(async (file) =>
-        (
-          await git({
-            cwd: snapshotRoot,
-            args: ["cat-file", "blob", `:${posix.join(path, file)}`],
-          })
-        ).toString("utf8"),
+      [posix.join(path, "package.json"), posix.join(installPath, lockfile)].map(async (file) =>
+        (await git({ cwd: snapshotRoot, args: ["cat-file", "blob", `:${file}`] })).toString("utf8"),
       ),
     );
+    const importer = posix.relative(installPath, path) || ".";
     const manifest = parseJson({ value: manifestText, description: "candidate package.json" });
     const declared = ["dependencies", "devDependencies"]
       .map((field) =>
@@ -653,11 +666,18 @@ async function runUpgrade({
     if (lockfile === "package-lock.json") {
       const lock = parseJson({ value: lockText, description: "candidate package-lock.json" });
       const packages = lock !== null && typeof lock === "object" ? Object(lock.packages) : {};
-      locked = Object(packages["node_modules/next"]).version;
+      locked = Object(
+        packages[posix.join(importer, "node_modules/next")] ?? packages["node_modules/next"],
+      ).version;
     } else if (lockfile === "pnpm-lock.yaml") {
-      const importer = /^ {2}\.:\n((?: {4}.*\n)*)/mu.exec(lockText);
+      const key = importer.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const dependencies = new RegExp(
+        `^ {2}(?:${key}|'${key}'|"${key}"):\\n((?: {4}.*\\n)*)`,
+        "mu",
+      ).exec(lockText);
       const entry =
-        importer && /^ {6}next:\n {8}specifier: .*\n {8}version: ([^\s(]+)/mu.exec(importer[1]);
+        dependencies &&
+        /^ {6}next:\n {8}specifier: .*\n {8}version: ([^\s(]+)/mu.exec(dependencies[1]);
       locked = entry ? entry[1] : undefined;
     } else {
       // A Yarn 1 entry starts with its comma-separated keys, such as "next@^15.5.0, next@15.5.1:".
@@ -709,6 +729,7 @@ async function main(env) {
     const { path, baseSha, status, reason } = await checkUpgrade({
       root: await realpath(env.NEXT_UPGRADE_ROOT),
       appPath: env.NEXT_UPGRADE_APP_PATH,
+      installPath: env.NEXT_UPGRADE_INSTALL_PATH,
       policy: env.NEXT_UPGRADE_POLICY,
       cliPath: await realpath(env.NEXT_UPGRADE_CLI_PATH),
     });
@@ -749,6 +770,7 @@ async function main(env) {
     root: await realpath(env.NEXT_UPGRADE_ROOT),
     artifactDirectory: env.NEXT_UPGRADE_ARTIFACT_DIR,
     appPath: env.NEXT_UPGRADE_APP_PATH,
+    installPath: env.NEXT_UPGRADE_INSTALL_PATH,
     policy: env.NEXT_UPGRADE_POLICY,
     cliPath: await realpath(env.NEXT_UPGRADE_CLI_PATH),
     agent: env.NEXT_UPGRADE_AGENT,
