@@ -405,7 +405,8 @@ async function checkUpgradeAt({
   const installHome = join(scratch, `${id}-install-home`);
   await mkdir(installHome);
   // The install can run dependency code as the agent user, which could plant git config such as a
-  // clean filter in .git for the runner's later git status to run, so .git waits outside its reach.
+  // clean filter in any .git for the runner's later git status to run, so the root .git waits outside
+  // its reach and every .git left behind, including one inside a submodule, is removed.
   const gitDirectory = join(privateRoot, `${id}.git`);
   await rename(join(candidateRoot, ".git"), gitDirectory);
   for (const path of [candidateRoot, installHome]) {
@@ -444,7 +445,12 @@ async function checkUpgradeAt({
       });
     }
 
-    await rm(join(candidateRoot, ".git"), { recursive: true, force: true });
+    for (const entry of await readdir(candidateRoot, { recursive: true, withFileTypes: true })) {
+      if (entry.name === ".git") {
+        await rm(join(entry.parentPath, entry.name), { recursive: true, force: true });
+      }
+    }
+
     await rename(gitDirectory, join(candidateRoot, ".git"));
   } catch (reclaimError) {
     if (installError) {
@@ -463,7 +469,10 @@ async function checkUpgradeAt({
   }
 
   await rm(installHome, { recursive: true, force: true });
-  const installedStatus = await git({ cwd: candidateRoot, args: ["status", "--porcelain", "-z"] });
+  const installedStatus = await git({
+    cwd: candidateRoot,
+    args: ["status", "--porcelain", "-z", "--ignore-submodules=all"],
+  });
 
   const { stdout: versionOutput } = await run({
     file: process.execPath,
@@ -502,9 +511,12 @@ async function checkUpgradeAt({
 
   if (handoff.status === "ready") {
     if (
-      !(await git({ cwd: candidateRoot, args: ["status", "--porcelain", "-z"] })).equals(
-        installedStatus,
-      )
+      !(
+        await git({
+          cwd: candidateRoot,
+          args: ["status", "--porcelain", "-z", "--ignore-submodules=all"],
+        })
+      ).equals(installedStatus)
     ) {
       throw new Error("The CLI handoff changed the candidate checkout.");
     }
